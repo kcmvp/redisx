@@ -397,6 +397,107 @@ func TestStartActivePing(t *testing.T) {
 	}
 }
 
+func TestNextRetryInterval(t *testing.T) {
+	policy := retryPolicy{min: time.Second, max: 60 * time.Second, stable: 30 * time.Second}
+
+	tests := []struct {
+		name    string
+		current time.Duration
+		stable  bool
+		want    time.Duration
+	}{
+		{name: "unstable doubles", current: time.Second, stable: false, want: 2 * time.Second},
+		{name: "unstable doubles below cap", current: 10 * time.Second, stable: false, want: 20 * time.Second},
+		{name: "unstable caps at maximum", current: 40 * time.Second, stable: false, want: 60 * time.Second},
+		{name: "unstable stays at maximum", current: 60 * time.Second, stable: false, want: 60 * time.Second},
+		{name: "stable resets to minimum", current: 45 * time.Second, stable: true, want: time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := policy.next(tt.current, tt.stable); got != tt.want {
+				t.Fatalf("retryPolicy.next(%v, %v) = %v, want %v", tt.current, tt.stable, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestRetryBackoffPacing 用假服务端验证 run 循环的重连节奏：
+// 短命连接必须持续升级退避（否则就是重连风暴），稳定连接必须复位退避。
+func TestRetryBackoffPacing(t *testing.T) {
+	t.Run("short-lived connection keeps escalating", func(t *testing.T) {
+		// stable 设为 1h ⇒ 任何连接都算"不稳定"，退避只升不降。
+		policy := retryPolicy{min: 20 * time.Millisecond, max: 80 * time.Millisecond, stable: time.Hour}
+
+		var upgrader websocket.Upgrader
+		var connects atomic.Int32
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			connects.Add(1)
+			_ = conn.Close() // 连上即掐：模拟对端 / 中间链路持续终止连接
+		}))
+		defer server.Close()
+
+		s := startWithRetryPolicy(t, server.URL, policy)
+		defer func() {
+			_ = s.Close()
+		}()
+
+		time.Sleep(500 * time.Millisecond)
+
+		// 退避 20→40→80→80… ⇒ 500ms 内约 8 次；若"连上即复位"则近 25 次。
+		if got := connects.Load(); got > 14 {
+			t.Fatalf("short-lived reconnects were not backed off: %d connections in 500ms", got)
+		}
+	})
+
+	t.Run("stable connection resets backoff", func(t *testing.T) {
+		// 存活 20ms > stable(10ms) ⇒ 每轮断开都复位退避。
+		policy := retryPolicy{min: 5 * time.Millisecond, max: 80 * time.Millisecond, stable: 10 * time.Millisecond}
+
+		var upgrader websocket.Upgrader
+		var connects atomic.Int32
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			connects.Add(1)
+			time.Sleep(20 * time.Millisecond)
+			_ = conn.Close()
+		}))
+		defer server.Close()
+
+		s := startWithRetryPolicy(t, server.URL, policy)
+		defer func() {
+			_ = s.Close()
+		}()
+
+		time.Sleep(600 * time.Millisecond)
+
+		// 每轮 20ms 存活 + 5ms 退避 ≈ 25ms ⇒ 600ms 内约 24 次；
+		// 若退避未复位则会快速升到上限，只会有 ~8 次。
+		if got := connects.Load(); got < 15 {
+			t.Fatalf("stable connection did not reset backoff: %d connections in 600ms", got)
+		}
+	})
+}
+
+func startWithRetryPolicy(t *testing.T, serverURL string, policy retryPolicy) *Stream[testDocument] {
+	t.Helper()
+
+	s := newStream(toWebsocketURL(serverURL), DefaultStreamHandler[testDocument], 0)
+	s.retry = policy
+	go s.run(s.restoreSubscriptions)
+
+	return s
+}
+
 func waitInstruction(t *testing.T, instructions <-chan recordedInstruction) recordedInstruction {
 	t.Helper()
 
