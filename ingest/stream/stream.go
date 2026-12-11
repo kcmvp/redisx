@@ -26,6 +26,43 @@ const (
 	websocketTimeout     = 60 * time.Second
 )
 
+// retryPolicy 控制断线重连的退避节奏。
+type retryPolicy struct {
+	// min 是退避下限，也是"故障已恢复"后的复位值。
+	min time.Duration
+	// max 是退避上限。
+	max time.Duration
+	// stable 是"连接算稳定"的存活门槛，决定一次断开是否复位退避。
+	stable time.Duration
+}
+
+// defaultRetryPolicy 是生产默认退避参数；构造后只读，故可安全并发访问。
+var defaultRetryPolicy = retryPolicy{
+	min:    time.Second,
+	max:    60 * time.Second,
+	stable: 30 * time.Second,
+}
+
+// next 计算下一次重连前的等待时长。
+//
+// stable 表示刚断开的那条连接是否"稳定存活"过 p.stable：
+//   - stable：视为一次性故障、链路已恢复 ⇒ 退避复位到下限，尽快重连；
+//   - 不稳定（连上即被对端 / 中间链路掐断）：继续指数升级至上限。
+//
+// 【为什么不能"一连上就复位"】对端（或 NAT）若持续在数秒内掐断连接，
+// "连上即复位"会把退避永远钉在下限，把一次故障放大成每秒一次的重连风暴：
+// 连接被掐 ⇒ 等下限 ⇒ 重连（成功但短命）⇒ 退避被复位 ⇒ 又被掐 ⇒ 又是下限…
+// 只有活过 p.stable 才算"真的连上了"，此时复位才成立。
+func (p retryPolicy) next(current time.Duration, stable bool) time.Duration {
+	if stable {
+		return p.min
+	}
+	if next := current * 2; next < p.max {
+		return next
+	}
+	return p.max
+}
+
 var (
 	// ErrClosed reports that the stream has already been closed.
 	ErrClosed = errors.New("stream: closed")
@@ -51,6 +88,7 @@ type Stream[D x.Document] struct {
 	doneC    chan struct{}
 
 	pingInterval time.Duration
+	retry        retryPolicy
 
 	closeOnce sync.Once
 
@@ -263,6 +301,7 @@ func newStream[D x.Document](endpoint string, handler StreamHandler[D], pingInte
 		handler:      handler,
 		doneC:        make(chan struct{}),
 		pingInterval: pingInterval,
+		retry:        defaultRetryPolicy,
 		subs:         make(map[string]struct{}),
 	}
 }
@@ -280,8 +319,7 @@ func start[D x.Document](endpoint string, handler StreamHandler[D], subscribe Su
 }
 
 func (s *Stream[D]) run(afterConnect func(*conn) error) {
-	retryInterval := time.Second
-	const maxRetryInterval = 60 * time.Second
+	retryInterval := s.retry.min
 
 	messageHandler := s.handler(s.out)
 
@@ -295,11 +333,17 @@ func (s *Stream[D]) run(afterConnect func(*conn) error) {
 
 		slog.Info("starting stream", "url", s.endpoint)
 
+		stable := false
+
 		c, err := feed(s.endpoint, s.pingInterval, messageHandler, func(err error) {
 			slog.Error("stream error", "url", s.endpoint, "error", err)
 		})
 		if err != nil {
-			slog.Error("dial stream failed", "url", s.endpoint, "error", err)
+			slog.Error("dial stream failed",
+				"url", s.endpoint,
+				"error", err,
+				"retry_in", s.retry.next(retryInterval, stable),
+			)
 		} else {
 			if afterConnect != nil {
 				if err := afterConnect(c); err != nil {
@@ -311,7 +355,7 @@ func (s *Stream[D]) run(afterConnect func(*conn) error) {
 			}
 
 			s.setConn(c)
-			retryInterval = time.Second
+			connectedAt := time.Now()
 
 			select {
 			case <-s.doneC:
@@ -322,7 +366,13 @@ func (s *Stream[D]) run(afterConnect func(*conn) error) {
 				return
 			case <-c.doneC:
 				s.clearConn(c)
-				slog.Info("stream disconnected", "url", s.endpoint)
+				lifetime := time.Since(connectedAt)
+				stable = lifetime >= s.retry.stable
+				slog.Info("stream disconnected",
+					"url", s.endpoint,
+					"lifetime", lifetime.Round(time.Millisecond),
+					"retry_in", s.retry.next(retryInterval, stable),
+				)
 			}
 		}
 
@@ -332,10 +382,7 @@ func (s *Stream[D]) run(afterConnect func(*conn) error) {
 			return
 		}
 
-		retryInterval *= 2
-		if retryInterval > maxRetryInterval {
-			retryInterval = maxRetryInterval
-		}
+		retryInterval = s.retry.next(retryInterval, stable)
 	}
 }
 
