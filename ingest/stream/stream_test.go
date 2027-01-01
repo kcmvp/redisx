@@ -3,6 +3,7 @@ package stream
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -352,6 +353,33 @@ func TestDetectConnTreatsInboundMessagesAsAlive(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if err := ws.WriteMessage(websocket.TextMessage, []byte(`ping`)); err != nil {
 		t.Fatalf("connection was closed despite inbound traffic: %v", err)
+	}
+}
+
+// TestShouldReportReadError 固定读泵的上报判据：
+// 本端关闭 socket 产生的 net.ErrClosed 是次生表征、不得上报；
+// 只有真实的对端/网络错误才上报。
+func TestShouldReportReadError(t *testing.T) {
+	localClose := &net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed}
+	remoteReset := errors.New("read tcp 10.0.0.1:443: connection reset by peer")
+
+	tests := []struct {
+		name   string
+		err    error
+		silent bool
+		want   bool
+	}{
+		{name: "local close is suppressed", err: localClose, silent: false, want: false},
+		{name: "explicit silent is suppressed", err: remoteReset, silent: true, want: false},
+		{name: "remote reset is reported", err: remoteReset, silent: false, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := shouldReportReadError(tt.err, tt.silent); got != tt.want {
+				t.Fatalf("shouldReportReadError(%v, %v) = %v, want %v", tt.err, tt.silent, got, tt.want)
+			}
+		})
 	}
 }
 

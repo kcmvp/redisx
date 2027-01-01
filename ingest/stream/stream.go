@@ -5,6 +5,7 @@ package stream
 import (
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -579,7 +580,7 @@ func feed(endpoint string, pingInterval time.Duration, handler func([]byte), err
 		for {
 			_, message, readErr := ws.ReadMessage()
 			if readErr != nil {
-				if !silent.Load() {
+				if shouldReportReadError(readErr, silent.Load()) {
 					errHandler(readErr)
 				}
 				return
@@ -590,6 +591,16 @@ func feed(endpoint string, pingInterval time.Duration, handler func([]byte), err
 	}()
 
 	return c, nil
+}
+
+// shouldReportReadError 判定读泵拿到的错误是否值得上报。
+//
+// net.ErrClosed（"use of closed network connection"）只可能由本端主动关闭
+// socket 产生：对端 FIN/RST 只会报 EOF / ECONNRESET。内部拆链（保活 ping
+// 写失败、超时无响应、写协程失败）关闭 socket 时，阻塞中的读探针会拿到该
+// 错误，它只是"本端已关"的次生表征、并非真实的流错误，故与 silent 一样略过。
+func shouldReportReadError(readErr error, silent bool) bool {
+	return !silent && !errors.Is(readErr, net.ErrClosed)
 }
 
 func sleepRetry(duration time.Duration, done <-chan struct{}) bool {
