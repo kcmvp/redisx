@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -140,6 +141,42 @@ func TestCollectPrivateIPsPrefersLANOrder(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("Filter()[%d] = %q, want %q; got=%v", i, got[i], want[i], got)
 		}
+	}
+}
+
+// closeCon must label the closing connection with its REAL port role.
+// Regression: closeCon used to read connPortRole AFTER clearConnPortRole, so the
+// map lookup missed, connPortRole fell back to "ctrl", and every closed
+// connection (including app-port pool conns) was mislabeled ctrl.
+func TestCloseConLabelsRealPortRole(t *testing.T) {
+	tests := []struct {
+		name     string
+		role     portRole
+		wantPort string
+	}{
+		{name: "app conn", role: portRoleApp, wantPort: "app"},
+		{name: "ctrl conn", role: portRoleCtrl, wantPort: "ctrl"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := mustOpenDB(t, mustTempDBFile(t, "closecon-"+tt.wantPort))
+
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			defer slog.SetDefault(prev)
+
+			conn := &authKeyMismatchMockConn{ctx: ""}
+			setConnPortRole(conn, tt.role)
+
+			closeCon(conn, nil, db)
+
+			got := buf.String()
+			if !strings.Contains(got, "port_role="+tt.wantPort) {
+				t.Fatalf("closeCon log = %q, want port_role=%s", got, tt.wantPort)
+			}
+		})
 	}
 }
 
@@ -769,7 +806,7 @@ func rawCmd(t *testing.T, conn net.Conn, timeout time.Duration, args ...string) 
 }
 
 // App port must never allow any read/write against _auth_:* SSoT namespace.
-// This is gate1_NoAuthNsAccessOnAppPort (#1 filter, before gate2/gate3/gate4),
+// This is denyAuthNamespaceAccessOnAppPort (first filter, before the other three),
 // so even when AUTH is satisfied and the command passes every other gate we
 // still reply with literal "No Privilege".
 func (s *ServerTestSuite) TestAppPortHasNoAuthNsPrivilege() {
@@ -778,7 +815,7 @@ func (s *ServerTestSuite) TestAppPortHasNoAuthNsPrivilege() {
 	dbPath := testutil.DBPath(t)
 	appP, ctrlP := testutil.AllocateTwoFreePorts(t)
 
-	// Seed explicit auth values so gate2_AuthKeyMatch + gate3_CommandByPortRole
+	// Seed explicit auth values so denyAuthKeyPortMismatch + denyCtrlOnlyCommandsOnAppPort
 	// pass cleanly — the test is about privilege, not AUTH failures.
 	const (
 		appAuth  = "s.app-auth-778"

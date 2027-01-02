@@ -332,21 +332,21 @@ func TestBootstrapAuth_IdempotentSeedsEqualPersisted(t *testing.T) {
 	}
 }
 
-// ─── gate2_AuthKeyMatch ───
+// ─── denyAuthKeyPortMismatch ───
 
-// gate2MockConn is a minimal mock for gate2 testing.
-type gate2MockConn struct {
+// authKeyMismatchMockConn is a minimal mock for denyAuthKeyPortMismatch testing.
+type authKeyMismatchMockConn struct {
 	redcon.Conn
 	ctx     any
 	lastErr string
 }
 
-func (m *gate2MockConn) Context() any          { return m.ctx }
-func (m *gate2MockConn) WriteError(msg string) { m.lastErr = msg }
-func (m *gate2MockConn) RemoteAddr() string    { return "127.0.0.1:0" }
+func (m *authKeyMismatchMockConn) Context() any          { return m.ctx }
+func (m *authKeyMismatchMockConn) WriteError(msg string) { m.lastErr = msg }
+func (m *authKeyMismatchMockConn) RemoteAddr() string    { return "127.0.0.1:0" }
 
-func TestGate2_AuthKeyMatch(t *testing.T) {
-	db := mustOpenDB(t, mustTempDBFile(t, "gate2"))
+func TestDenyAuthKeyPortMismatch(t *testing.T) {
+	db := mustOpenDB(t, mustTempDBFile(t, "authkey-mismatch"))
 	// Bootstrap with known keys
 	_, _, _, err := db.bootstrapAuth("app-key-123", "ctrl-key-456")
 	if err != nil {
@@ -437,7 +437,7 @@ func TestGate2_AuthKeyMatch(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mockConn := &gate2MockConn{ctx: tt.ctx}
+			mockConn := &authKeyMismatchMockConn{ctx: tt.ctx}
 			// Set the port role
 			connRoleMu.Lock()
 			connRoleMap[mockConn] = tt.role
@@ -459,7 +459,7 @@ func TestGate2_AuthKeyMatch(t *testing.T) {
 				globalMu.Unlock()
 			}()
 
-			rejected := gate2_AuthKeyMatch(mockConn, tt.cmdName, db)
+			rejected := denyAuthKeyPortMismatch(mockConn, tt.cmdName, db)
 			if tt.wantReject {
 				if !rejected {
 					t.Fatal("expected rejection")
@@ -476,12 +476,12 @@ func TestGate2_AuthKeyMatch(t *testing.T) {
 	}
 }
 
-// TestGate2_NoAuthConfigured tests that when no auth is configured, all commands pass.
-func TestGate2_NoAuthConfigured(t *testing.T) {
-	db := mustOpenDB(t, mustTempDBFile(t, "gate2-noauth"))
+// TestDenyAuthKeyPortMismatch_NoAuthConfigured tests that when no auth is configured, all commands pass.
+func TestDenyAuthKeyPortMismatch_NoAuthConfigured(t *testing.T) {
+	db := mustOpenDB(t, mustTempDBFile(t, "authkey-mismatch-noauth"))
 	// Don't bootstrap auth — DB has no _auth_ keys
 
-	mockConn := &gate2MockConn{ctx: "any-key"}
+	mockConn := &authKeyMismatchMockConn{ctx: "any-key"}
 	connRoleMu.Lock()
 	connRoleMap[mockConn] = portRoleApp
 	connRoleMu.Unlock()
@@ -491,7 +491,7 @@ func TestGate2_NoAuthConfigured(t *testing.T) {
 		connRoleMu.Unlock()
 	}()
 
-	rejected := gate2_AuthKeyMatch(mockConn, "SET", db)
+	rejected := denyAuthKeyPortMismatch(mockConn, "SET", db)
 	if rejected {
 		t.Fatal("expected no rejection when auth not configured")
 	}
@@ -511,7 +511,7 @@ func TestConnAuthenticated(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			conn := &gate2MockConn{ctx: tc.ctx}
+			conn := &authKeyMismatchMockConn{ctx: tc.ctx}
 			if got := connAuthenticated(conn); got != tc.want {
 				t.Fatalf("connAuthenticated() = %v, want %v", got, tc.want)
 			}

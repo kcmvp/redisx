@@ -1425,7 +1425,7 @@ func (s *CmdTestSuite) TestStrictGates() {
 		require.Contains(t, resp, "not registered")
 	})
 
-	t.Run("KEYS_app_port_Gate1_reject", func(t *testing.T) {
+	t.Run("KEYS_app_port_auth_ns_reject", func(t *testing.T) {
 		resp, _ := runRESP(appAddr, appAuth, [][]string{{"keys", "*"}})
 		require.Contains(t, resp, "No Privilege")
 	})
@@ -2149,9 +2149,10 @@ func (s *CmdTestSuite) TestUpdateArgvMatrix() {
 }
 
 // TestPortRoleGates covers the auth gates over the wire: AUTH role
-// mismatch (WRONGPASS on the wrong port), re-AUTH semantics, gate1
-// (_auth_ namespace + wildcard KEYS on app port), gate3 (ctrl-only
-// commands on app port) and NOAUTH for unauthenticated commands.
+// mismatch (WRONGPASS on the wrong port), re-AUTH semantics,
+// denyAuthNamespaceAccessOnAppPort (_auth_ namespace + wildcard KEYS on app
+// port), denyCtrlOnlyCommandsOnAppPort (ctrl-only commands on app port)
+// and NOAUTH for unauthenticated commands.
 func (s *CmdTestSuite) TestPortRoleGates() {
 	appAuth, ctrlAuth := "gate-app-key", "gate-ctrl-key"
 	appAddr, ctrlAddr, _ := s.bootServerFor(appAuth, ctrlAuth)
@@ -2260,20 +2261,21 @@ func (s *CmdTestSuite) TestPortRoleGates() {
 		s.Contains(resp, "NOAUTH authentication required")
 	})
 
-	s.Run("gate1 literal auth ns key on app port", func() {
+	s.Run("auth ns literal key on app port", func() {
 		resp := respRoundTrip(s.T(), appAddr, appAuth, [][]string{{"get", "_auth_:app_0"}})
 		s.Contains(resp, "No Privilege")
 	})
 
-	s.Run("gate1 wildcard keys sweep on app port", func() {
+	s.Run("auth ns wildcard keys sweep on app port", func() {
 		resp := respRoundTrip(s.T(), appAddr, appAuth, [][]string{{"keys", "user:*"}})
 		s.Contains(resp, "No Privilege")
 	})
 
-	s.Run("gate3 ctrl-only command on app port", func() {
+	s.Run("ctrl-only command on app port", func() {
 		// With REGSCH/REGIDX/DROPSCH/DROPIDX removed, KEYS is the remaining
-		// ctrl-only command word; a bare (wildcard-free) pattern passes Gate 1
-		// and must be rejected by the Gate-3 ctrl-port allowlist.
+		// ctrl-only command word; a bare (wildcard-free) pattern is not blocked
+		// by denyAuthNamespaceAccessOnAppPort, so it must be rejected by the
+		// app-port command allowlist (denyCtrlOnlyCommandsOnAppPort).
 		resp := respRoundTrip(s.T(), appAddr, appAuth, [][]string{{"keys", "user"}})
 		s.Contains(resp, "only allowed on the ctrl port")
 	})

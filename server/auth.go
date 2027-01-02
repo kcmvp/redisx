@@ -113,9 +113,8 @@ func loadAllAuthPortKeys(db *DB) (appValues, ctrlValues map[string]struct{}, def
 	return appValues, ctrlValues, defaultApp, defaultCtrl, nil
 }
 
-// gate2_AuthKeyMatch rejects connections that have already issued a successful
-// AUTH (gate #1 lets the AUTH command pass) but whose provided key is NOT
-// valid for the port they connected to.
+// denyAuthKeyPortMismatch 拒绝那些已通过 AUTH（AUTH/HELLO/CLIENT 命令自身放行）
+// 但所用 key 与该连接所在端口不匹配的连接。
 //
 // Rules:
 //   - IPC internal key: always pass, any port.
@@ -123,7 +122,7 @@ func loadAllAuthPortKeys(db *DB) (appValues, ctrlValues map[string]struct{}, def
 //     slot are accepted. Even if the key IS a valid ctrl key, further cmds
 //     on the app port are rejected with WRONGPASS.
 //   - ctrl port: symmetric — only values under `_auth_:ctrl_N` slots accepted.
-func gate2_AuthKeyMatch(conn redcon.Conn, cmdName string, db *DB) (reject bool) {
+func denyAuthKeyPortMismatch(conn redcon.Conn, cmdName string, db *DB) (reject bool) {
 	cmdLower := cmdName
 	if len(cmdName) > 0 {
 		cmdLower = toLowerInPlace(cmdName)
@@ -134,7 +133,7 @@ func gate2_AuthKeyMatch(conn redcon.Conn, cmdName string, db *DB) (reject bool) 
 	}
 	appValues, ctrlValues, defaultApp, defaultCtrl, err := loadAllAuthPortKeys(db)
 	if err != nil {
-		slog.Warn("Gate2 reject: failed to read _auth_ port-role keys from storage",
+		slog.Warn("AUTH key/port-role mismatch: failed to read _auth_ port-role keys from storage",
 			"port_role", connPortRole(conn).string(), "remote", conn.RemoteAddr(), "cmd", cmdName, "error", err)
 		conn.WriteError("ERR internal auth state unavailable")
 		return true
@@ -156,7 +155,7 @@ func gate2_AuthKeyMatch(conn redcon.Conn, cmdName string, db *DB) (reject bool) 
 	}
 	// If the key the client used for AUTH does NOT match ANY port-role-bound
 	// value set (i.e. it's an external limit-based key or a legacy key), we
-	// don't enforce role binding via gate2 (role binding is for _auth_:app_N /
+	// don't enforce role binding via denyAuthKeyPortMismatch (role binding is for _auth_:app_N /
 	// ctrl_N values only). In that case let the request through and let later
 	// gates (command-word, mtls, internal write-guard) enforce if needed.
 	_, inApp := appValues[authedKey]
@@ -168,7 +167,7 @@ func gate2_AuthKeyMatch(conn redcon.Conn, cmdName string, db *DB) (reject bool) 
 	switch role {
 	case portRoleApp:
 		if !inApp {
-			slog.Warn("Gate2 reject: app-port conn authenticated with wrong-role key",
+			slog.Warn("AUTH key/port-role mismatch: app-port conn authenticated with wrong-role key",
 				"port_role", role.string(), "remote", conn.RemoteAddr(), "cmd", cmdName)
 			msg := "WRONGPASS invalid or wrong auth key for app port"
 			if defaultCtrl != "" && authedKey == defaultCtrl {
@@ -179,7 +178,7 @@ func gate2_AuthKeyMatch(conn redcon.Conn, cmdName string, db *DB) (reject bool) 
 		}
 	case portRoleCtrl:
 		if !inCtrl {
-			slog.Warn("Gate2 reject: ctrl-port conn authenticated with wrong-role key",
+			slog.Warn("AUTH key/port-role mismatch: ctrl-port conn authenticated with wrong-role key",
 				"port_role", role.string(), "remote", conn.RemoteAddr(), "cmd", cmdName)
 			msg := "WRONGPASS invalid or wrong auth key for ctrl port"
 			if defaultApp != "" && authedKey == defaultApp {
@@ -224,12 +223,11 @@ func portAuthRequired(db *DB, role portRole) (authRequired bool, err error) {
 	}
 }
 
-// gate1_NoAuthNsAccessOnAppPort is the #1 filter in the command pipeline.
-// If the connection is the app port and the command touches any `_auth_:*`
-// key — either as a literal key (Arg1 has the _auth_: prefix) OR via a
-// sweeping KEYS/SCAN glob pattern that contains wildcards — the request is
-// immediately rejected with "No Privilege".
-func gate1_NoAuthNsAccessOnAppPort(conn redcon.Conn, cmd redcon.Command) bool {
+// denyAuthNamespaceAccessOnAppPort 是命令管道的第一道闸。
+// 连接来自 app 端口且命令触及任一 `_auth_:*` 键时拒绝 —— 无论是字面键
+// （Arg1 带 _auth_: 前缀）还是带通配符的 KEYS/SCAN 扫描模式，都立即
+// 以 "No Privilege" 拒绝。
+func denyAuthNamespaceAccessOnAppPort(conn redcon.Conn, cmd redcon.Command) bool {
 	if connPortRole(conn) != portRoleApp {
 		return false
 	}
@@ -284,19 +282,19 @@ func toLowerInPlace(s string) string {
 	return s
 }
 
-// gate3_CommandByPortRole blocks CTRL-only command words from reaching the
-// app-port listener. Fail-closed: allowlist map for app-port (13 handshake +
-// shared biz cmds), ctrl-port = pass everything.
+// denyCtrlOnlyCommandsOnAppPort 拦截仅限 ctrl 的命令词进入 app 端口监听器。
+// 失败即拒（fail-closed）：app 端口只放行白名单（13 个握手 + 共享业务命令），
+// ctrl 端口则全部放行。
 //
-// MVP before D3 dual-port: default conn role = ctrl-port → every cmd passes.
-func gate3_CommandByPortRole(conn redcon.Conn, cmdName string) (reject bool) {
+// MVP（D3 双端口落地前）：默认连接角色 = ctrl 端口 → 每条命令都放行。
+func denyCtrlOnlyCommandsOnAppPort(conn redcon.Conn, cmdName string) (reject bool) {
 	role := connPortRole(conn) // ctrl/app; MVP defaults to "ctrl"
 	if role == portRoleCtrl {
 		return false
 	}
 	// app-port → only allow allowlist. Build once at init time from proto.
 	if !appPortCmdAllowlist[cmdName] {
-		slog.Warn("app-port attempted ctrl-only command (Gate1 reject)",
+		slog.Warn("app-port attempted ctrl-only command",
 			"remote", conn.RemoteAddr(), "cmd", cmdName)
 		conn.WriteError("ERR No Privilege: '" + cmdName + "' is a Meta Management command, only allowed on the ctrl port. Connect via the ctrl port and use --ctrl-auth, or run equivalent data operations on this app port.")
 		return true
@@ -304,14 +302,14 @@ func gate3_CommandByPortRole(conn redcon.Conn, cmdName string) (reject bool) {
 	return false
 }
 
-// gate4_SourceAndMTLS validates Caddy forward PROXY v2 real source IP +
-// cert OU/CN. MVP structure only: always returns reject=false until D3+mTLS is wired.
-func gate4_SourceAndMTLS(conn redcon.Conn, cmdName string) (reject bool) {
+// denyUntrustedSourceOrMTLS 校验 Caddy 转发的 PROXY v2 真实源 IP + 证书
+// OU/CN。仅 MVP 结构占位：在 D3+mTLS 接通前恒返回 reject=false。
+func denyUntrustedSourceOrMTLS(conn redcon.Conn, cmdName string) (reject bool) {
 	return false
 }
 
 // appPortCmdAllowlist is the set of command words (lowercase) allowed through
-// Gate 1 when a connection's role == portRoleApp. Built once at init().
+// denyCtrlOnlyCommandsOnAppPort when a connection's role == portRoleApp. Built once at init().
 // Commands intentionally omitted from here are rejected on the app port
 // (fail-closed security).
 var appPortCmdAllowlist = map[string]bool{}

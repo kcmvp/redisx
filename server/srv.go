@@ -343,7 +343,9 @@ func getListenAndServeFn() func(portRole, string, func(redcon.Conn, redcon.Comma
 }
 
 func closeCon(conn redcon.Conn, err error, db *DB) {
-	clearConnPortRole(conn)
+	// 必须在 clearConnPortRole 之前读取真实角色：一旦清空，connPortRole 只能
+	// 兜底返回 ctrl（见 auth.go），会把所有 app 连接的关闭事件误标成 ctrl。
+	role := connPortRole(conn)
 
 	ctx := conn.Context()
 	var prevAuth string
@@ -353,11 +355,12 @@ func closeCon(conn redcon.Conn, err error, db *DB) {
 
 	releaseAuthConn(prevAuth, db)
 
+	clearConnPortRole(conn)
+
 	authStateMu.Lock()
 	current := authKeyConnCounts[prevAuth]
 	authStateMu.Unlock()
 
-	role := connPortRole(conn)
 	if err != nil {
 		slog.Info("connection closed", "port_role", role.string(), "remote", conn.RemoteAddr(), "auth_key", prevAuth, "active", current, "error", err)
 	} else {
@@ -401,16 +404,16 @@ func handleCommand(conn redcon.Conn, cmd redcon.Command, db *DB, ps *redcon.PubS
 
 	cmdName := strings.ToLower(string(cmd.Args[0]))
 
-	if gate1_NoAuthNsAccessOnAppPort(conn, cmd) {
+	if denyAuthNamespaceAccessOnAppPort(conn, cmd) {
 		return
 	}
-	if gate2_AuthKeyMatch(conn, cmdName, db) {
+	if denyAuthKeyPortMismatch(conn, cmdName, db) {
 		return
 	}
-	if gate3_CommandByPortRole(conn, cmdName) {
+	if denyCtrlOnlyCommandsOnAppPort(conn, cmdName) {
 		return
 	}
-	if gate4_SourceAndMTLS(conn, cmdName) {
+	if denyUntrustedSourceOrMTLS(conn, cmdName) {
 		return
 	}
 	// Note: per-command argc validation lives inside each handler.
